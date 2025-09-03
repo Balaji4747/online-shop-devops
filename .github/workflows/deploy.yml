@@ -1,0 +1,216 @@
+name: Deploy Online Shop Application
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  AWS_REGION: us-west-2
+  ECR_REPOSITORY: online-shop-app
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: app/package-lock.json
+
+    - name: Install dependencies
+      working-directory: ./app
+      run: npm ci
+
+    - name: Run linting
+      working-directory: ./app
+      run: npm run lint
+
+    - name: Run tests
+      working-directory: ./app
+      run: npm run test:coverage
+
+    - name: Security audit
+      working-directory: ./app
+      run: npm audit --audit-level high
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    
+    outputs:
+      image-tag: ${{ steps.build-image.outputs.image-tag }}
+      
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Build and push Docker image
+      id: build-image
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+      working-directory: ./app
+      run: |
+        # Build Docker image
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+        
+        # Security scan
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+          -v $HOME/Library/Caches:/root/.cache/ \
+          aquasec/trivy:latest image --exit-code 0 --severity HIGH,CRITICAL \
+          $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        
+        # Push image to ECR
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+        
+        echo "image-tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy-staging:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+    environment: staging
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Deploy to staging
+      run: |
+        # Update Auto Scaling Group launch template
+        aws autoscaling update-auto-scaling-group \
+          --auto-scaling-group-name online-shop-asg \
+          --launch-template LaunchTemplateName=online-shop-lt,Version='$Latest'
+        
+        # Trigger instance refresh for blue-green deployment
+        aws autoscaling start-instance-refresh \
+          --auto-scaling-group-name online-shop-asg \
+          --preferences MinHealthyPercentage=50,InstanceWarmup=300
+
+    - name: Run integration tests
+      run: |
+        # Wait for deployment to complete
+        sleep 300
+        
+        # Get ALB DNS name
+        ALB_DNS=$(aws elbv2 describe-load-balancers \
+          --names online-shop-alb \
+          --query 'LoadBalancers[0].DNSName' \
+          --output text)
+        
+        # Health check
+        curl -f http://$ALB_DNS/health || exit 1
+        
+        # API tests
+        curl -f http://$ALB_DNS/api/products || exit 1
+
+  deploy-production:
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Blue-Green Deployment
+      run: |
+        # Get current target group (blue)
+        CURRENT_TG=$(aws elbv2 describe-listeners \
+          --load-balancer-arn $(aws elbv2 describe-load-balancers \
+            --names online-shop-alb \
+            --query 'LoadBalancers[0].LoadBalancerArn' \
+            --output text) \
+          --query 'Listeners[0].DefaultActions[0].TargetGroupArn' \
+          --output text)
+        
+        # Determine green target group
+        if [[ $CURRENT_TG == *"blue"* ]]; then
+          GREEN_TG_NAME="online-shop-green-tg"
+        else
+          GREEN_TG_NAME="online-shop-blue-tg"
+        fi
+        
+        # Update Auto Scaling Group to use green target group
+        aws autoscaling attach-load-balancer-target-groups \
+          --auto-scaling-group-name online-shop-asg \
+          --target-group-arns $(aws elbv2 describe-target-groups \
+            --names $GREEN_TG_NAME \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+        
+        # Start instance refresh
+        aws autoscaling start-instance-refresh \
+          --auto-scaling-group-name online-shop-asg \
+          --preferences MinHealthyPercentage=50,InstanceWarmup=300
+        
+        # Wait for healthy targets
+        sleep 600
+        
+        # Switch traffic to green
+        aws elbv2 modify-listener \
+          --listener-arn $(aws elbv2 describe-listeners \
+            --load-balancer-arn $(aws elbv2 describe-load-balancers \
+              --names online-shop-alb \
+              --query 'LoadBalancers[0].LoadBalancerArn' \
+              --output text) \
+            --query 'Listeners[0].ListenerArn' \
+            --output text) \
+          --default-actions Type=forward,TargetGroupArn=$(aws elbv2 describe-target-groups \
+            --names $GREEN_TG_NAME \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+
+    - name: Post-deployment verification
+      run: |
+        # Get ALB DNS name
+        ALB_DNS=$(aws elbv2 describe-load-balancers \
+          --names online-shop-alb \
+          --query 'LoadBalancers[0].DNSName' \
+          --output text)
+        
+        # Verify deployment
+        for i in {1..10}; do
+          if curl -f http://$ALB_DNS/health; then
+            echo "Deployment successful!"
+            break
+          fi
+          sleep 30
+        done
